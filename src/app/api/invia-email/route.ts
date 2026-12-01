@@ -2,9 +2,8 @@ import { NextResponse } from 'next/server';
 import { Resend } from 'resend';
 import { render } from '@react-email/render';
 import { TSCTemplate } from '@/components/emails/TSCTemplate';
+import { LunaQuoteTemplate } from '@/components/emails/LunaQuoteTemplate';
 import { createClient } from '@supabase/supabase-js'; // Importiamo Supabase
-
-const resend = new Resend(process.env.RESEND_API_KEY);
 
 console.log("--- DEBUG CHIAVI SUPABASE ---");
 console.log("URL:", process.env.NEXT_PUBLIC_SUPABASE_URL ? "OK" : "MANCANTE");
@@ -27,7 +26,7 @@ const supabase = createClient(supabaseUrl, supabaseKey, {
 export async function POST(request: Request) {
   try {
     const body = await request.json();
-    const { to, subject, message, senderType } = body;
+    const { to, subject, message, name, senderType } = body;
 
     // 1. Controllo Dati
     if (!to || !subject || !message) {
@@ -35,28 +34,33 @@ export async function POST(request: Request) {
     }
 
     // 2. Configurazione Mittente
-    let fromEmail = 'Tabacchi San Clemente Caffè <info@tsccaffe.it>'; 
+    const isLuna = senderType === 'luna';
+    const mailer = new Resend(isLuna ? process.env.RESEND_API_KEY_LUNAEVENTS : process.env.RESEND_API_KEY);
+    let fromEmail = 'Tabacchi San Clemente Caffè <info@tsccaffe.it>';
     let replyToEmail = 'info@tsccaffe.it';
 
     if (senderType === 'supporto') {
       fromEmail = 'TSC Caffè Assistenza Clienti <supporto@tsccaffe.it>';
-      replyToEmail = 'info@tsccaffe.it'; 
+      replyToEmail = 'info@tsccaffe.it';
+    } else if (isLuna) {
+      fromEmail = 'Luna Events <info@lunaevents.it>';
+      replyToEmail = 'info@lunaevents.it';
     }
 
     // 3. Render HTML
-    const emailHtml = await render(TSCTemplate({ 
-      messaggio: message, 
-      oggetto: subject 
-    }));
+    const emailHtml = await render(isLuna
+      ? LunaQuoteTemplate({ name: name?.trim() || 'Cliente', quoteNumber: '', customMessage: message, generalEmail: true, subject })
+      : TSCTemplate({ messaggio: message, oggetto: subject })
+    );
 
     // 4. Invio con Resend
-    const data = await resend.emails.send({
+    const data = await mailer.emails.send({
       from: fromEmail,
       to: [to],
       subject: subject,
       html: emailHtml,
       replyTo: replyToEmail,
-      bcc: ['info@tsccaffe.it'] // Manteniamo la copia carbone per sicurezza
+      ...(!isLuna ? { bcc: ['info@tsccaffe.it'] } : {})
     });
 
     if (data.error) {

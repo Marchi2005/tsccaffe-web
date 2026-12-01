@@ -13,10 +13,12 @@ interface LunaQuoteEmailProps {
   name: string;
   quoteNumber: string;
   customMessage: string;
+  generalEmail?: boolean;
+  subject?: string;
 }
 
 // --- FOOTER CONDIVISO ---
-const SharedFooter = () => (
+const SharedFooter = ({ generalEmail = false }: { generalEmail?: boolean }) => (
   <Section style={footer}>
     <Text style={footerBrandTitle}>Luna Events</Text>
     <Text style={footerSubtitle}>di Tabacchi San Clemente Caffè</Text>
@@ -38,12 +40,12 @@ const SharedFooter = () => (
       © {new Date().getFullYear()} — Tutti i diritti riservati • P.IVA: 04124110612
     </Text>
     <Text style={disclaimerText}>
-      Questa è una notifica automatica generata dal sistema. Si prega di non rispondere direttamente a questa email.
+      {generalEmail ? 'Puoi rispondere direttamente a questa email per continuare la conversazione.' : 'Questa è una notifica automatica generata dal sistema. Si prega di non rispondere direttamente a questa email.'}
     </Text>
   </Section>
 );
 
-export const LunaQuoteTemplate = ({ name, quoteNumber, customMessage }: LunaQuoteEmailProps) => {
+export const LunaQuoteTemplate = ({ name, quoteNumber, customMessage, generalEmail = false, subject }: LunaQuoteEmailProps) => {
   // Converte i ritorni a capo in paragrafi o interruzioni pulite per React
   const formattedMessage = customMessage ? customMessage : "In allegato trovi la proposta personalizzata elaborata per il tuo evento.";
 
@@ -63,30 +65,34 @@ export const LunaQuoteTemplate = ({ name, quoteNumber, customMessage }: LunaQuot
 
           {/* Contenuto Principale */}
           <Section style={content}>
-            <Text style={titleCustomer}>Il tuo Preventivo Luna Events</Text>
+            <Text style={titleCustomer}>{generalEmail ? (subject || 'Un messaggio da Luna Events') : 'Il tuo Preventivo Luna Events'}</Text>
             
             <Text style={paragraphGreeting}>Gentile {name || 'Cliente'},</Text>
             
             {/* Messaggio Personalizzato inviato dall'Admin */}
             <Text style={paragraphMessage}>{formattedMessage}</Text>
             
-            <Text style={paragraph}>
-              Il documento allegato alla presente racchiude tutti i dettagli dei servizi proposti, le specifiche d'allestimento e i costi trasparenti relativi alle tue richieste.
-            </Text>
+            {!generalEmail && (
+              <>
+                <Text style={paragraph}>
+                  Il documento allegato alla presente racchiude tutti i dettagli dei servizi proposti, le specifiche d'allestimento e i costi trasparenti relativi alle tue richieste.
+                </Text>
 
-            {/* Riferimento Pratica Discreto */}
-            <Section style={referenceBox}>
-              <Text style={referenceTitle}>Riferimento Pratica</Text>
-              <Text style={referenceCode}>{quoteNumber}</Text>
-            </Section>
+                {/* Riferimento Pratica Discreto */}
+                <Section style={referenceBox}>
+                  <Text style={referenceTitle}>Riferimento Pratica</Text>
+                  <Text style={referenceCode}>{quoteNumber}</Text>
+                </Section>
+              </>
+            )}
 
             <Text style={paragraphClosing}>
-              Restiamo a tua completa disposizione per qualsiasi modifica, chiarimento o per fissare un appuntamento dedicato.
+              {generalEmail ? 'Restiamo a tua disposizione.' : 'Restiamo a tua completa disposizione per qualsiasi modifica, chiarimento o per fissare un appuntamento dedicato.'}
             </Text>
           </Section>
 
           {/* Footer del Brand */}
-          <SharedFooter />
+          <SharedFooter generalEmail={generalEmail} />
         </Container>
       </Body>
     </Html>
