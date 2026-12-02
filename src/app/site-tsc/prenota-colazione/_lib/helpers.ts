@@ -4,7 +4,7 @@ export const getDrinkPrice = (drinkStr: string) => {
   if (!drinkStr || drinkStr.toLowerCase().includes("grazie") || drinkStr.toLowerCase().includes("nessun")) return 0;
   const baseName = drinkStr.split(" (")[0];
   const drinkDef = DRINKS_DATA.find(d => d.label === baseName);
-  let base = drinkDef?.price || 1.50;
+  const base = drinkDef?.price || 1.50;
   let extra = 0;
   if (drinkStr.toLowerCase().includes("grande")) {
     extra = drinkStr.toLowerCase().includes("ginseng") ? 0.30 : 0.20;
@@ -14,9 +14,13 @@ export const getDrinkPrice = (drinkStr: string) => {
 
 export const getPastryPrice = (pastryStr: string) => {
   if (!pastryStr || pastryStr.toLowerCase().includes("nessun") || pastryStr.toLowerCase().includes("grazie")) return 0;
-  const cleanName = pastryStr.replace(" (Vegano)", "").replace(" (Senza Glutine)", "");
-  const pastryDef = PASTRIES_DATA.find(p => p.label === cleanName);
-  return pastryDef?.price || 1.30;
+  const cleanName = pastryStr
+    .replace(/^Cornetto\s+/i, "")
+    .replace(" (Vegano)", "")
+    .replace(" (Senza Glutine)", "")
+    .trim();
+  const pastryDef = PASTRIES_DATA.find(p => p.label.toLowerCase() === cleanName.toLowerCase());
+  return pastryDef?.price ?? 0;
 };
 
 export function calculateDistance(lat1: number, lon1: number, lat2: number, lon2: number) {

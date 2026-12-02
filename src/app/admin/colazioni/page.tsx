@@ -1,9 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { supabase } from "@/lib/supabase";
+import { useCallback, useEffect, useState } from "react";
 import Fuse from 'fuse.js';
 import { Scanner } from '@yudiel/react-qr-scanner';
+import type { IDetectedBarcode } from '@yudiel/react-qr-scanner';
 import {
   CheckCircle2,
   Package,
@@ -32,7 +32,8 @@ import Link from "next/link";
 import clsx from "clsx";
 import { format } from "date-fns";
 import { it } from "date-fns/locale";
-import { useRouter } from "next/navigation";
+import { getColazioneOrders, updateColazioneOrderStatus } from "./actions";
+import { logoutAdmin } from "../login/actions";
 
 // 🔧 1. NUOVO TIPO ORDINATO: Niente più drink_1, peluche, ecc. Solo campi essenziali.
 type Order = {
@@ -76,8 +77,11 @@ function getVisualStatus(dbStatus: string): 'pending' | 'confirmed' | 'completed
 function parseOrderNotes(rawNotes: string | null) {
   if (!rawNotes) return { scontrino: [], customerNotes: "", scontoInfo: "" };
 
+  // Rimuoviamo i metadati Telegram interni salvati nel campo notes senza
+  // mostrarli nello scontrino o nelle note visibili in amministrazione.
+  const visibleNotes = rawNotes.replace(/\n?\[\[TSC_TELEGRAM_MESSAGE_ID:\d+:[a-f0-9]{64}\]\]/g, "").trimEnd();
   // Dividiamo per le varie sezioni
-  const parts = rawNotes.split("--- NOTE CLIENTE ---");
+  const parts = visibleNotes.split("--- NOTE CLIENTE ---");
   let scontrinoRaw = parts[0]?.replace("--- DETTAGLI SCONTRINO ---", "").trim() || "";
   const customerNotesRaw = parts[1]?.trim() || "";
 
@@ -165,6 +169,8 @@ export default function AdminDashboard() {
   const [filter, setFilter] = useState<'all' | 'pending' | 'completed'>('all');
   const [searchQuery, setSearchQuery] = useState("");
   const [showScanner, setShowScanner] = useState(false);
+  const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   const [stats, setStats] = useState({
     totalOrders: 0,
@@ -174,41 +180,18 @@ export default function AdminDashboard() {
     netRevenue: 0
   });
 
-  const router = useRouter();
-
   const handlePrint = () => window.print();
-  const handleLogout = () => router.push("/");
+  const handleLogout = async () => { await logoutAdmin(); };
 
-  const fetchOrders = async () => {
-    setLoading(true);
-    const { data, error } = await supabase
-      .from('web_orders')
-      .select('*')
-      .neq('status', 'bozza_in_attesa') // Nascondiamo ordini abbandonati su stripe
-      .order('created_at', { ascending: false });
+  const calculateStats = useCallback((data: Order[]) => {
+    const activeOrders = data.filter(o => getVisualStatus(o.status) !== 'cancelled');
+    let gross = 0;
+    let fees = 0;
 
-    if (error) {
-      console.error("Errore fetch ordini:", error);
-    } else {
-      setOrders(data as Order[]);
-      calculateStats(data as Order[]);
-    }
-    setLoading(false);
-  };
-
-  const calculateStats = (data: Order[]) => {
-  const activeOrders = data.filter(o => getVisualStatus(o.status) !== 'cancelled');
-  let gross = 0;
-  let fees = 0;
-  let totalDiscounts = 0; // 🆕
-
-  activeOrders.forEach(order => {
-    gross += order.total_price;
-    totalDiscounts += (order.discount_applied || 0); // 🆕
-    if (order.payment_method === 'card') {
-      fees += calculateStripeFee(order.total_price);
-    }
-  });
+    activeOrders.forEach(order => {
+      gross += Number(order.total_price || 0);
+      if (order.payment_method === 'card') fees += calculateStripeFee(Number(order.total_price || 0));
+    });
 
     const pendingCount = data.filter(o => {
       const visual = getVisualStatus(o.status);
@@ -220,24 +203,51 @@ export default function AdminDashboard() {
       pendingOrders: pendingCount,
       grossRevenue: gross,
       stripeFees: fees,
-      netRevenue: gross - fees
+      netRevenue: gross - fees,
     });
-  };
+  }, []);
+
+  const fetchOrders = useCallback(async () => {
+    setLoading(true);
+    setFetchError(null);
+    try {
+      const result = await getColazioneOrders();
+      if (!result.success) {
+        setFetchError(result.message);
+        return;
+      }
+      const orderData = result.orders as Order[];
+      setOrders(orderData);
+      calculateStats(orderData);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Errore imprevisto nel caricamento degli ordini.";
+      console.error("Errore fetch ordini:", message);
+      setFetchError(message);
+    } finally {
+      setLoading(false);
+    }
+  }, [calculateStats]);
 
   const updateStatus = async (id: string, newVisualStatus: 'confirmed' | 'completed' | 'cancelled') => {
-    setOrders(prev => prev.map(o => o.id === id ? { ...o, status: newVisualStatus } : o));
+    if (updatingOrderId) return;
+    setUpdatingOrderId(id);
+    try {
+      const result = await updateColazioneOrderStatus(id, newVisualStatus);
+      if (!result.success) {
+        alert(result.message);
+        await fetchOrders();
+        return;
+      }
 
-    const { error } = await supabase
-      .from('web_orders')
-      .update({ status: newVisualStatus })
-      .eq('id', id);
-
-    if (error) {
-      alert("Errore aggiornamento stato");
-      fetchOrders();
-    } else {
-      const updatedOrders = orders.map(o => o.id === id ? { ...o, status: newVisualStatus } : o);
+      const updatedOrders = orders.map(o => o.id === id ? { ...o, status: result.status } : o);
+      setOrders(updatedOrders);
       calculateStats(updatedOrders);
+    } catch (error) {
+      console.error("Errore inatteso aggiornamento ordine:", error);
+      alert(error instanceof Error ? error.message : "Errore inatteso durante l’aggiornamento dell’ordine.");
+      await fetchOrders();
+    } finally {
+      setUpdatingOrderId(null);
     }
   };
 
@@ -245,7 +255,7 @@ export default function AdminDashboard() {
     fetchOrders();
     const interval = setInterval(fetchOrders, 30000);
     return () => clearInterval(interval);
-  }, []);
+  }, [fetchOrders]);
 
   // --- LOGICA FILTRO + RICERCA CON FUSE.JS ---
   useEffect(() => {
@@ -272,7 +282,7 @@ export default function AdminDashboard() {
   }, [orders, filter, searchQuery]);
 
 
-  const handleScan = (detectedCodes: any[]) => {
+  const handleScan = (detectedCodes: IDetectedBarcode[]) => {
     if (detectedCodes && detectedCodes.length > 0) {
       const code = detectedCodes[0].rawValue;
       if (code) {
@@ -429,6 +439,7 @@ export default function AdminDashboard() {
           </div>
 
           {/* LISTA ORDINI */}
+          {fetchError && <div role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 p-4 text-sm font-semibold text-red-700">{fetchError}</div>}
           <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4 sm:gap-6">
             {filteredOrders.length === 0 ? (
               <div className="col-span-full py-12 text-center text-slate-400">
@@ -544,21 +555,23 @@ export default function AdminDashboard() {
                     <div className="p-3 bg-slate-50 border-t border-slate-100 grid grid-cols-2 gap-3 pl-5">
                       {visualStatus !== 'completed' && visualStatus !== 'cancelled' ? (
                         <>
-                          <button onClick={() => updateStatus(order.id, 'cancelled')} className="flex justify-center items-center gap-2 py-3 rounded-xl text-xs font-bold text-slate-500 hover:bg-white hover:text-red-600 hover:shadow-sm border border-transparent hover:border-slate-200 transition-all">
+                          <button disabled={updatingOrderId === order.id} onClick={() => updateStatus(order.id, 'cancelled')} className="flex justify-center items-center gap-2 py-3 rounded-xl text-xs font-bold text-slate-500 hover:bg-white hover:text-red-600 hover:shadow-sm border border-transparent hover:border-slate-200 transition-all disabled:opacity-50">
                             ANNULLA
                           </button>
 
                           {showIncassaButton ? (
                             <button
+                              disabled={updatingOrderId === order.id}
                               onClick={() => updateStatus(order.id, 'confirmed')}
-                              className="flex justify-center items-center gap-2 py-3 rounded-xl text-xs font-bold text-white shadow-sm transition-all active:scale-95 bg-emerald-600 hover:bg-emerald-700 animate-pulse"
+                              className="flex justify-center items-center gap-2 py-3 rounded-xl text-xs font-bold text-white shadow-sm transition-all active:scale-95 bg-emerald-600 hover:bg-emerald-700 animate-pulse disabled:opacity-50"
                             >
                               <Banknote size={16} /> INCASSA ORA
                             </button>
                           ) : (
                             <button
+                              disabled={updatingOrderId === order.id}
                               onClick={() => updateStatus(order.id, visualStatus === 'pending' ? 'confirmed' : 'completed')}
-                              className={clsx("flex justify-center items-center gap-2 py-3 rounded-xl text-xs font-bold text-white shadow-sm transition-all active:scale-95", visualStatus === 'pending' ? "bg-slate-900 hover:bg-slate-800" : "bg-emerald-600 hover:bg-emerald-700")}
+                              className={clsx("flex justify-center items-center gap-2 py-3 rounded-xl text-xs font-bold text-white shadow-sm transition-all active:scale-95 disabled:opacity-50", visualStatus === 'pending' ? "bg-slate-900 hover:bg-slate-800" : "bg-emerald-600 hover:bg-emerald-700")}
                             >
                               {visualStatus === 'pending' ? 'PREPARA' : 'COMPLETA'} <CheckCircle2 size={16} />
                             </button>

@@ -1,8 +1,7 @@
 import Link from "next/link";
-import { Check, Coffee, Truck, MessageCircle, Phone, Home } from "lucide-react"; 
-// 🔧 IMPORT AGGIORNATO ALLA NUOVA CARTELLA DELLE COLAZIONI
-import { confirmOrderPayment } from "@/app/site-tsc/prenota-colazione/actions"; 
+import { Check, Truck, MessageCircle, Phone, Home } from "lucide-react";
 import OrderQRSection from "@/components/OrderQRSection"; 
+import PaymentStatusRefresh from "./PaymentStatusRefresh";
 import { createClient } from "@supabase/supabase-js"; 
 
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL!;
@@ -22,23 +21,23 @@ export default async function SuccessPage({ searchParams }: Props) {
 
   let showTicket = false;
   let orderAddress = ""; 
+  let isPaymentConfirmed = false;
 
   // 1. Logica di conferma e recupero dati
   if (finalOrderId) {
     try {
-      // Conferma del pagamento tramite Server Action
-      await confirmOrderPayment(finalOrderId);
-
-      // Recuperiamo i dati dell'ordine per la UI
+      // La pagina di ritorno non marca mai l'ordine come pagato: lo fa il webhook
+      // Stripe dopo aver verificato la firma e lo stato della sessione.
       const { data: orderData, error } = await supabase
         .from('web_orders')
-        .select('address') 
+        .select('address, status')
         .eq('id', finalOrderId)
         .single();
 
       if (orderData && !error) {
         orderAddress = orderData.address || ""; 
-        if (orderAddress === 'RITIRO IN SEDE') {
+        isPaymentConfirmed = orderData.status === 'pagato_online';
+        if (isPaymentConfirmed && orderAddress === 'RITIRO IN SEDE') {
           showTicket = true;
         }
       }
@@ -49,6 +48,7 @@ export default async function SuccessPage({ searchParams }: Props) {
 
   return (
     <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 p-6 pt-12 animate-fade-in">
+      {finalOrderId && !isPaymentConfirmed && <PaymentStatusRefresh />}
       <div className="bg-white p-0 rounded-[2.5rem] shadow-2xl shadow-emerald-100/50 border border-slate-100 text-center relative overflow-hidden max-w-sm w-full">
         
         <div className="absolute top-0 left-0 w-full h-40 bg-gradient-to-b from-emerald-50 to-white z-0" />
@@ -59,14 +59,18 @@ export default async function SuccessPage({ searchParams }: Props) {
             <Check size={32} strokeWidth={3} className="text-emerald-500" />
           </div>
 
-          <h1 className="text-2xl font-black text-slate-800 mb-2 tracking-tight">Ordine Confermato!</h1>
+          <h1 className="text-2xl font-black text-slate-800 mb-2 tracking-tight">
+            {isPaymentConfirmed ? "Ordine Confermato!" : "Pagamento in verifica"}
+          </h1>
           
           <p className="text-slate-500 font-medium text-sm leading-relaxed mb-6 px-2">
-            Grazie! Il pagamento è andato a buon fine. La tua colazione è in preparazione.
+            {isPaymentConfirmed
+              ? "Grazie! Il pagamento è andato a buon fine. La tua colazione è in preparazione."
+              : "Stiamo verificando il pagamento. Se hai completato il pagamento, aggiorna questa pagina tra qualche secondo."}
           </p>
 
           {/* CONDIZIONE: Ticket o Spedizione */}
-          {finalOrderId ? (
+          {finalOrderId && isPaymentConfirmed ? (
              showTicket ? (
                <div className="w-full animate-fade-in-up">
                  <OrderQRSection orderId={finalOrderId} />
@@ -79,7 +83,7 @@ export default async function SuccessPage({ searchParams }: Props) {
                   <div>
                       <p className="text-sm text-emerald-900 font-bold">Consegna a Domicilio</p>
                       <p className="text-xs text-emerald-700/80 mt-1 leading-snug">
-                          Il tuo ordine verrà consegnato all'indirizzo indicato: <br/>
+                          Il tuo ordine verrà consegnato all&apos;indirizzo indicato: <br/>
                           <span className="font-semibold italic text-emerald-800 mt-1 block">
                             {orderAddress || "Indirizzo in fase di elaborazione..."}
                           </span>
@@ -87,6 +91,10 @@ export default async function SuccessPage({ searchParams }: Props) {
                   </div>
                </div>
              )
+          ) : finalOrderId ? (
+             <div className="p-4 bg-amber-50 rounded-xl border border-amber-100 mb-4">
+               <p className="text-amber-700 text-xs font-bold">Ordine in attesa di conferma Stripe</p>
+             </div>
           ) : (
              <div className="p-4 bg-red-50 rounded-xl border border-red-100 mb-4">
                <p className="text-red-500 text-xs font-bold uppercase">ID Ordine non trovato</p>

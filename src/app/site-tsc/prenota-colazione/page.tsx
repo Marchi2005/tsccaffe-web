@@ -1,7 +1,6 @@
 "use client";
 
 import { useState, useEffect, useActionState, useMemo } from "react";
-import Script from "next/script";
 import clsx from "clsx";
 import { User, Users, Utensils, PartyPopper } from "lucide-react";
 
@@ -23,11 +22,6 @@ import NotesSection from "./_components/notes-section";
 import UserDetailsSection from "./_components/user-details-section";
 import PaymentSection from "./_components/payment-section";
 import ScontrinoRiepilogo from "./_components/scontrino";
-
-// 💡 CONFIGURAZIONE MAPPE: 
-// La chiave API serve qui solo per caricare lo script, la logica vera e propria
-// (come il raggio di km) vive dentro `_components/user-details-section.tsx`.
-const GOOGLE_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || "";
 
 type ActionState = {
   success: boolean;
@@ -77,7 +71,7 @@ export default function PrenotaColazionePage() {
 
   // Sezione 4: Promozioni
   const [promoCodeInput, setPromoCodeInput] = useState("");
-  const [appliedPromo, setAppliedPromo] = useState<any>(null);
+  const [appliedPromo, setAppliedPromo] = useState<{ code: string; discount_type: string; discount_value: number; id?: string } | null>(null);
   const [promoError, setPromoError] = useState<string | null>(null);
   const [isValidatingPromo, setIsValidatingPromo] = useState(false);
 
@@ -90,7 +84,8 @@ export default function PrenotaColazionePage() {
   const [isTomorrow, setIsTomorrow] = useState(false);
   const [address, setAddress] = useState("");
   const [addressError, setAddressError] = useState<string | null>(null);
-  const [isMapsLoaded, setIsMapsLoaded] = useState(false);
+  const [deliveryFee, setDeliveryFee] = useState(0);
+  const [deliveryQuoteToken, setDeliveryQuoteToken] = useState("");
 
   // Sezione 7: Pagamento
   const [paymentMethod, setPaymentMethod] = useState("instore");
@@ -172,7 +167,7 @@ export default function PrenotaColazionePage() {
         setAppliedPromo(data);
         setPromoError(null);
       }
-    } catch (err) {
+    } catch {
       setPromoError("Errore di connessione.");
     } finally {
       setIsValidatingPromo(false);
@@ -186,7 +181,7 @@ export default function PrenotaColazionePage() {
   // ==========================================
   const cartData = useCartCalculator({
     peopleCount, menus, bulkDrinks, bulkPastries,
-    spremuteCount, succhiCounters, paymentMethod, appliedPromo, giftBoxSelected
+    spremuteCount, succhiCounters, paymentMethod, appliedPromo, giftBoxSelected, deliveryFee: delivery === "domicilio" ? deliveryFee : 0
   });
 
   const hasGlutenFreeNutella = cartData.items.some(i => i.name.toLowerCase().includes('senza glutine') && i.name.toLowerCase().includes('nutella'));
@@ -196,9 +191,6 @@ export default function PrenotaColazionePage() {
   // ==========================================
   return (
     <div className="min-h-screen bg-slate-50 font-sans flex flex-col w-full max-w-[100vw] overflow-x-hidden md:overflow-x-clip">
-      {/* Caricamento di Google Maps */}
-      <Script src={`https://maps.googleapis.com/maps/api/js?key=${GOOGLE_API_KEY}&libraries=places`} strategy="afterInteractive" onLoad={() => setIsMapsLoaded(true)} />
-
       <main className="flex-grow pt-20 sm:pt-32 w-full max-w-[100vw] flex flex-col">
         <div className="max-w-7xl w-full mx-auto grid md:grid-cols-12 min-h-[calc(100vh-200px)] gap-4 md:gap-8 px-4 sm:px-6 items-start">
 
@@ -278,7 +270,8 @@ export default function PrenotaColazionePage() {
                   delivery={delivery} setDelivery={setDelivery}
                   address={address} setAddress={setAddress}
                   addressError={addressError} setAddressError={setAddressError}
-                  isMapsLoaded={isMapsLoaded}
+                  deliveryFee={deliveryFee} setDeliveryFee={setDeliveryFee}
+                  deliveryQuoteToken={deliveryQuoteToken} setDeliveryQuoteToken={setDeliveryQuoteToken}
                 />
 
                 {/* --- 7. PAGAMENTO --- */}
@@ -298,7 +291,7 @@ export default function PrenotaColazionePage() {
                     <SubmitButton
                       label={paymentMethod === 'card' ? "Vai al Pagamento" : "Conferma Ordine"}
                       price={cartData.total}
-                      disabled={!time || cartData.total <= 0 || (delivery === 'domicilio' && (!address || !!addressError))}
+                      disabled={!time || cartData.total <= 0 || (delivery === 'domicilio' && (!address || !deliveryQuoteToken || !!addressError))}
                     />
                     {state.message && !state.success && (
                       <div className="bg-red-50 text-red-600 p-2 rounded-xl text-center text-[11px] mt-2 border border-red-100 font-bold animate-shake">

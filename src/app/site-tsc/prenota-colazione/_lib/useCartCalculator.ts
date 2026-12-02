@@ -5,6 +5,12 @@ import { PRICE_CONFEZIONE_REGALO } from "@/lib/schemas";
 const PRICE_SPREMUTA = 2.50;
 const PRICE_SUCCO = 2.50;
 
+interface PromoForCart {
+  code: string;
+  discount_type: string;
+  discount_value: number;
+}
+
 interface UseCartProps {
   peopleCount: number | '5+';
   menus: { drink: string; pastry: string }[];
@@ -13,15 +19,16 @@ interface UseCartProps {
   spremuteCount: number;
   succhiCounters: Record<string, number>;
   paymentMethod: string;
-  appliedPromo: any;
+  appliedPromo: PromoForCart | null;
   giftBoxSelected: boolean;
+  deliveryFee: number;
 }
 
 export function useCartCalculator(props: UseCartProps) {
-  const { peopleCount, menus, bulkDrinks, bulkPastries, spremuteCount, succhiCounters, paymentMethod, appliedPromo, giftBoxSelected } = props;
+  const { peopleCount, menus, bulkDrinks, bulkPastries, spremuteCount, succhiCounters, paymentMethod, appliedPromo, giftBoxSelected, deliveryFee } = props;
 
   return useMemo(() => {
-    let items: Array<{ name: string, qty: number, price: number }> = [];
+    const items: Array<{ name: string, qty: number, price: number }> = [];
     let subtotal = 0;
 
     if (peopleCount === '5+') {
@@ -63,6 +70,11 @@ export function useCartCalculator(props: UseCartProps) {
       }
     }
 
+    if (deliveryFee > 0) {
+      items.push({ name: "🚚 Spedizione", qty: 1, price: deliveryFee });
+      subtotal += deliveryFee;
+    }
+
     let stripeFeeValue = 0;
     if (paymentMethod === 'card') {
       stripeFeeValue = Math.round(((subtotal * 0.015) + 0.25) * 100) / 100;
@@ -97,5 +109,5 @@ export function useCartCalculator(props: UseCartProps) {
 
     const total = Math.round(finalTotal * 100) / 100;
     return { items, total, promoDiscountApplied: promoDiscountValue };
-  }, [peopleCount, menus, bulkDrinks, bulkPastries, spremuteCount, succhiCounters, paymentMethod, appliedPromo, giftBoxSelected]);
+  }, [peopleCount, menus, bulkDrinks, bulkPastries, spremuteCount, succhiCounters, paymentMethod, appliedPromo, giftBoxSelected, deliveryFee]);
 }

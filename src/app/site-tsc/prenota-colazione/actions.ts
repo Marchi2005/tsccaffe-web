@@ -6,6 +6,17 @@ import { redirect } from "next/navigation";
 import Stripe from "stripe";
 import { createClient } from "@supabase/supabase-js";
 import { DRINKS_DATA, PASTRIES_DATA, PRICE_SPREMUTA, PRICE_SUCCO, PRICE_CONFEZIONE_REGALO } from "@/lib/schemas";
+import { sendFinalTelegramMessage, sendPendingTelegramMessage, telegramRequest, withTelegramMessageMarker } from "@/lib/colazione-telegram";
+import { verifyDeliveryPayload, type DeliveryQuotePayload } from "@/lib/delivery-security";
+
+async function updateOrderNotificationFields(orderId: string, fields: Record<string, unknown>) {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  const database = url && serviceKey
+    ? createClient(url, serviceKey, { auth: { autoRefreshToken: false, persistSession: false } })
+    : supabase;
+  return database.from("web_orders").update(fields).eq("id", orderId);
+}
 
 // --- 1. FUNZIONI DI SUPPORTO SERVER ---
 
@@ -30,56 +41,29 @@ const getPriceServer = (name: string) => {
   return 0;
 };
 
-async function sendTelegramNotification(orderData: any, itemsSummary: string, isTomorrow: boolean) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  const chatId = process.env.TELEGRAM_CHAT_ID;
-  if (!token || !chatId) return;
-
-  const isCard = orderData.payment_method === 'card';
-  const statusEmoji = isCard ? "⏳ (Attesa Stripe)" : "✅ (Da pagare in cassa)";
-  const deliveryEmoji = orderData.delivery_type === 'ritiro' ? "🏪 RITIRO IN SEDE" : "🛵 CONSEGNA A DOMICILIO";
-  const giornoAlert = isTomorrow ? "⚠️🔴 ORDINE PER DOMANI 🔴⚠️" : "✅ ORDINE PER OGGI ✅";
-
-  const message = `
-${giornoAlert}
-📦 *NUOVO ORDINE # ${orderData.id.toString().slice(-5)}*
---------------------------------
-👤 *Cliente:* ${orderData.full_name}
-📞 *Tel:* ${orderData.phone}
-📍 *Tipo:* ${deliveryEmoji}
-🏠 *Indirizzo:* ${orderData.address}
-⏰ *Orario:* ${orderData.preferred_time}
-📅 *Giorno:* ${isTomorrow ? 'DOMANI' : 'OGGI'}
-
-🛒 *PRODOTTI:*
-${itemsSummary}
-
-${orderData.discount_applied > 0 ? `🎟️ *Sconto:* -${orderData.discount_applied.toFixed(2)}€` : ''}
-💰 *TOTALE DA INCASSARE:* €${orderData.total_price.toFixed(2)}
---------------------------------
-💳 *Metodo:* ${isCard ? 'CARTA ONLINE' : 'CONTANTI'}
-📊 *Stato:* ${statusEmoji}
-  `.trim();
-
-  try {
-    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ chat_id: chatId, text: message, parse_mode: 'Markdown' }),
-    });
-  } catch (err) { console.error("Errore Telegram:", err); }
-}
-
 // --- 2. ACTION PRINCIPALE ---
 
-export async function submitOrder(prevState: any, formData: FormData) {
+type SubmitOrderState = {
+  success: boolean;
+  message: string;
+  errors?: Record<string, string[]>;
+  orderId?: string;
+};
+
+type CartItem = { name: string; qty: number };
+
+export async function submitOrder(_prevState: SubmitOrderState, formData: FormData): Promise<SubmitOrderState> {
   const stripe = new Stripe(process.env.STRIPE_SECRET_KEY as string, {
-    apiVersion: "2025-01-27.acacia" as any,
+    // @ts-expect-error Il progetto usa la versione API Stripe già configurata, precedente ai tipi dell'SDK installato.
+    apiVersion: "2025-01-27.acacia",
     typescript: true,
   });
 
   // Estrazione dati base
-  const paymentMethod = formData.get("paymentMethod") as string; 
+  const paymentMethod = formData.get("paymentMethod") as string;
+  if (paymentMethod !== "card" && paymentMethod !== "instore") {
+    return { success: false, message: "Metodo di pagamento non valido." };
+  }
   const promoCodeId = formData.get("promoCodeId") as string | null;
   const isTomorrow = formData.get("isTomorrow") === "si";
   const preferredTime = formData.get("preferredTime") as string;
@@ -87,10 +71,16 @@ export async function submitOrder(prevState: any, formData: FormData) {
   const clientTotalPrice = parseFloat(formData.get("totalPrice") as string);
   const giftBoxSelected = formData.get("giftBoxSelected") === "si";
   
-  let parsedCart = [];
+  let parsedCart: CartItem[] = [];
   try {
-    parsedCart = JSON.parse(cartDetailsStr || "[]");
-  } catch (e) {
+    const rawCart: unknown = JSON.parse(cartDetailsStr || "[]");
+    if (!Array.isArray(rawCart) || !rawCart.every((item) =>
+      item && typeof item.name === "string" && Number.isInteger(item.qty) && item.qty > 0
+    )) {
+      return { success: false, message: "Il carrello non è valido." };
+    }
+    parsedCart = rawCart as CartItem[];
+  } catch {
     return { success: false, message: "Errore nel carrello." };
   }
 
@@ -113,47 +103,88 @@ export async function submitOrder(prevState: any, formData: FormData) {
     }
   }
 
-  // --- 🔒 SICUREZZA 2: RICALCOLO PREZZO E COUPON ---
-  let serverPrice = 0;
-  parsedCart.forEach((item: any) => {
+  // --- 🔒 SICUREZZA 2: VERIFICA INDIRIZZO, RICALCOLO TARIFFA E PREZZI ---
+  const deliveryType = String(formData.get("deliveryType") || "");
+  if (deliveryType !== "domicilio" && deliveryType !== "ritiro") {
+    return { success: false, message: "Seleziona consegna a domicilio o ritiro." };
+  }
+  const submittedAddress = deliveryType === "ritiro" ? "RITIRO IN SEDE" : String(formData.get("address") || "").trim();
+  let deliveryQuote: DeliveryQuotePayload | null = null;
+  if (deliveryType === "domicilio") {
+    const quoteToken = String(formData.get("deliveryQuoteToken") || "");
+    deliveryQuote = verifyDeliveryPayload<DeliveryQuotePayload>(quoteToken, "delivery-quote");
+    if (!deliveryQuote || deliveryQuote.address !== submittedAddress) {
+      return { success: false, message: "Verifica nuovamente l'indirizzo di consegna prima di inviare l'ordine." };
+    }
+  }
+  const deliveryFee = deliveryQuote?.fee || 0;
+
+  // I prezzi dei prodotti vengono ricalcolati dai listini server. Coupon applicato solo al cibo.
+  let merchandiseSubtotal = 0;
+  parsedCart.forEach((item) => {
     if (item.name.includes("Spremuta")) {
-      serverPrice += PRICE_SPREMUTA * item.qty;
+      merchandiseSubtotal += PRICE_SPREMUTA * item.qty;
     } else if (item.name.includes("Succo")) {
-      serverPrice += PRICE_SUCCO * item.qty;
+      merchandiseSubtotal += PRICE_SUCCO * item.qty;
     } else if (item.name.includes("🎁 Confezione Regalo")) {
-      serverPrice += PRICE_CONFEZIONE_REGALO * item.qty;
-    } else if (!item.name.startsWith("🎟️") && !item.name.startsWith("🎁") && !item.name.includes("Stripe")) {
-      serverPrice += getPriceServer(item.name) * item.qty;
+      merchandiseSubtotal += PRICE_CONFEZIONE_REGALO * item.qty;
+    } else if (!item.name.startsWith("🎟️") && !item.name.startsWith("🎁") && !item.name.includes("Stripe") && !item.name.includes("Spedizione")) {
+      merchandiseSubtotal += getPriceServer(item.name) * item.qty;
     }
   });
 
-  if (paymentMethod === 'card') {
-    serverPrice += Math.round(((serverPrice * 0.015) + 0.25) * 100) / 100;
-  }
-
   let serverDiscount = 0;
+  let appliedPromoCode: string | null = null;
   if (promoCodeId) {
-    const { data: promo } = await supabase.from('promo_codes').select('*').eq('id', promoCodeId).single();
-    if (promo && promo.is_active) {
-      if (promo.discount_type === 'percentage') {
-        serverDiscount = Math.round((serverPrice * (promo.discount_value / 100)) * 100) / 100;
-      } else {
-        serverDiscount = promo.discount_value;
-      }
-      serverPrice -= serverDiscount;
+    const { data: promo } = await supabase.from("promo_codes").select("*").eq("id", promoCodeId).single();
+    if (!promo || !promo.is_active || (promo.expires_at && new Date(promo.expires_at) < new Date()) || (promo.max_uses && promo.current_uses >= promo.max_uses)) {
+      return { success: false, message: "Il codice promozionale non è più valido. Rimuovilo e riprova." };
     }
+    appliedPromoCode = promo.code;
+    serverDiscount = promo.discount_type === "percentage"
+      ? Math.round((merchandiseSubtotal * (promo.discount_value / 100)) * 100) / 100
+      : Number(promo.discount_value);
+    serverDiscount = Math.min(merchandiseSubtotal, serverDiscount);
   }
 
-  const finalServerTotal = Math.floor(serverPrice * 10) / 10;
+  const serverSubtotal = merchandiseSubtotal - serverDiscount + deliveryFee;
+  let stripeFee = paymentMethod === "card" ? Math.round(((serverSubtotal * 0.015) + 0.25) * 100) / 100 : 0;
+  const totalBeforeRounding = serverSubtotal + stripeFee;
+  const remainder = Math.round((totalBeforeRounding % 0.10) * 100);
+  let finalServerTotal = totalBeforeRounding;
+  let roundingDiscount = 0;
+  if (remainder >= 7) {
+    finalServerTotal = Math.ceil(totalBeforeRounding * 10) / 10;
+    if (paymentMethod === "card") stripeFee += finalServerTotal - totalBeforeRounding;
+  } else if (remainder >= 1 && remainder <= 3) {
+    finalServerTotal = Math.floor(totalBeforeRounding * 10) / 10;
+    if (paymentMethod === "card") stripeFee += finalServerTotal - totalBeforeRounding;
+  } else if (remainder >= 4 && remainder <= 6) {
+    finalServerTotal = Math.floor(totalBeforeRounding * 10) / 10;
+    roundingDiscount = Math.round((totalBeforeRounding - finalServerTotal) * 100) / 100;
+  }
+  finalServerTotal = Math.round(finalServerTotal * 100) / 100;
 
-  if (Math.abs(finalServerTotal - clientTotalPrice) > 0.50) {
-    return { success: false, message: "Errore validazione prezzi." };
+  if (!Number.isFinite(clientTotalPrice) || Math.abs(finalServerTotal - clientTotalPrice) > 0.01) {
+    return { success: false, message: "Il totale è cambiato o non corrisponde. Aggiorna il carrello e riprova." };
   }
 
   // --- 3. SALVATAGGIO ---
-  const deliveryType = formData.get("deliveryType");
-  const address = deliveryType === 'ritiro' ? "RITIRO IN SEDE" : formData.get("address");
-  const orderSummary = parsedCart.map((item: any) => `• ${item.qty}x ${item.name}`).join("\n");
+  const address = submittedAddress;
+  const receiptItems = parsedCart.filter((item) =>
+    !item.name.startsWith("🎟️") && !item.name.startsWith("🎁 Sconto") &&
+    !item.name.includes("Stripe") && !item.name.includes("Spedizione")
+  );
+  const orderLines = receiptItems.map((item) => `• ${item.qty}x ${item.name}`);
+  if (appliedPromoCode && serverDiscount > 0) orderLines.push(`• 1x 🎟️ Codice: ${appliedPromoCode} (-€${serverDiscount.toFixed(2)})`);
+  if (deliveryQuote && deliveryFee > 0) {
+    const routeDistance = deliveryQuote.vehicle === "bici elettrica" ? deliveryQuote.bikeDistanceMeters : deliveryQuote.carDistanceMeters;
+    const distanceText = routeDistance === null ? "" : ` (${(routeDistance / 1000).toLocaleString("it-IT", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} km, ${deliveryQuote.vehicle})`;
+    orderLines.push(`• 1x 🚚 Spedizione${distanceText}: €${deliveryFee.toFixed(2)}`);
+  }
+  if (paymentMethod === "card") orderLines.push(`• 1x Commissioni Stripe: €${stripeFee.toFixed(2)}`);
+  if (roundingDiscount > 0) orderLines.push(`• 1x 🎁 Sconto Arrotondamento: -€${roundingDiscount.toFixed(2)}`);
+  const orderSummary = orderLines.join("\n");
 
   let finalNotes = `--- DETTAGLI SCONTRINO ---\n${orderSummary}\n\n--- NOTE CLIENTE ---\n${formData.get("notes") || 'Nessuna'}`;
   if (isTomorrow) finalNotes = `🚨 ORDINE PER DOMANI 🚨\n\n` + finalNotes;
@@ -182,8 +213,6 @@ export async function submitOrder(prevState: any, formData: FormData) {
 
   if (promoCodeId) await supabase.rpc('increment_promo_uses', { p_promo_id: promoCodeId });
 
-  await sendTelegramNotification(orderData, orderSummary, isTomorrow);
-
   // --- 4. GESTIONE STRIPE ---
   let stripeSessionUrl = "";
 
@@ -204,16 +233,39 @@ export async function submitOrder(prevState: any, formData: FormData) {
           quantity: 1,
         }],
         mode: "payment",
+        client_reference_id: orderData.id,
+        metadata: { order_id: orderData.id },
         success_url: `${baseUrl}/success-colazione?order_id=${orderData.id}`,
         cancel_url: `${baseUrl}/prenota-colazione`, 
       });
-      
-      if (session.url) {
-        stripeSessionUrl = session.url;
+      if (!session.url) return { success: false, message: "Impossibile avviare il pagamento Stripe." };
+      stripeSessionUrl = session.url;
+
+      try {
+        const telegramMessageId = await sendPendingTelegramMessage(orderData);
+        const notesWithMarker = withTelegramMessageMarker(orderData.notes, orderData.id, telegramMessageId);
+        const { error: telegramLinkError } = await updateOrderNotificationFields(orderData.id, { notes: notesWithMarker });
+        if (telegramLinkError) {
+          console.error("Errore salvataggio ID messaggio Telegram:", telegramLinkError.message);
+          try { await telegramRequest("deleteMessage", { message_id: telegramMessageId }); } catch { /* best effort */ }
+        }
+      } catch (telegramError) {
+        // Il cliente deve poter raggiungere Stripe anche se Telegram è indisponibile.
+        console.error("Errore notifica Telegram ordine in attesa:", telegramError);
       }
+
     } catch (e) {
       console.error("Stripe error:", e);
       return { success: false, message: "Errore Stripe." };
+    }
+  }
+
+  if (paymentMethod !== "card") {
+    try {
+      await sendFinalTelegramMessage(orderData, "da_pagare_in_sede");
+    } catch (telegramError) {
+      // L'ordine resta valido anche se il bot Telegram è momentaneamente indisponibile.
+      console.error("Errore notifica Telegram ordine in sede:", telegramError);
     }
   }
 
@@ -226,26 +278,4 @@ export async function submitOrder(prevState: any, formData: FormData) {
   return { success: true, message: "Ordine inviato con successo!", orderId: orderData.id };
 }
 
-export async function confirmOrderPayment(orderId: string) {
-  try {
-    const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    if (!serviceKey || !supabaseUrl) return { success: false, message: "Configurazione server mancante." };
-
-    const supabaseAdmin = createClient(supabaseUrl, serviceKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
-
-    const { data, error } = await supabaseAdmin
-      .from("web_orders")
-      .update({ status: 'pagato_online' })
-      .eq('id', orderId)
-      .select();
-
-    if (error) throw error;
-    return { success: true, data: data };
-  } catch (err: any) {
-    console.error("Errore conferma pagamento:", err.message);
-    return { success: false, message: err.message };
-  }
-}
+// Lo stato pagato viene aggiornato esclusivamente dal webhook Stripe verificato.
