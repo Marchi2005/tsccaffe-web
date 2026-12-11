@@ -350,7 +350,7 @@ export default function Footer() {
 
             {/* SOCIAL ICONS */}
             <div className="flex space-x-4">
-              <a href="https://instagram.com/tabacchisanclementecaffe" target="_blank" rel="noreferrer" className={clsx(
+              <a href="https://instagram.com/@tsccaffe" target="_blank" rel="noreferrer" className={clsx(
                   "p-2 rounded-full transition-all",
                   isLunaPage ? "bg-white border border-[#E8E1D9] text-[#7A0018] hover:bg-[#7A0018] hover:text-white shadow-sm" : "bg-slate-800 text-slate-300 hover:bg-brand-cyan hover:text-white"
               )}>
