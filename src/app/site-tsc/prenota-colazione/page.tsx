@@ -6,7 +6,6 @@ import { User, Users, Utensils, PartyPopper } from "lucide-react";
 
 // --- CONFIGURAZIONE E SERVER ---
 import { supabase } from "@/lib/supabase";
-import { TIMES } from "@/lib/schemas";
 import { submitOrder } from "./actions";
 
 // --- HOOK CUSTOM (Il "Cervello" Matematico) ---
@@ -20,8 +19,14 @@ import ExtraOptions from "./_components/extra-options";
 import PromoSection from "./_components/promo-section";
 import NotesSection from "./_components/notes-section";
 import UserDetailsSection from "./_components/user-details-section";
+import type { CalendarDayAvailability } from "./_components/calendar-picker";
 import PaymentSection from "./_components/payment-section";
 import ScontrinoRiepilogo from "./_components/scontrino";
+import { getDateKeyInTimeZone, getMinutesInTimeZone } from "@/lib/date-time";
+
+const TIME_ZONE = "Europe/Rome";
+
+type DayAvailability = CalendarDayAvailability & { times: string[] };
 
 type ActionState = {
   success: boolean;
@@ -81,7 +86,15 @@ export default function PrenotaColazionePage() {
   // Sezione 6: Dati Utente & Mappe
   const [delivery, setDelivery] = useState("domicilio");
   const [time, setTime] = useState("");
-  const [isTomorrow, setIsTomorrow] = useState(false);
+  const [now, setNow] = useState(() => new Date());
+  const today = getDateKeyInTimeZone(now, TIME_ZONE);
+  const [selectedDate, setSelectedDate] = useState(() => getDateKeyInTimeZone(new Date(), TIME_ZONE));
+  const [isCalendarOpen, setIsCalendarOpen] = useState(false);
+  const [currentMonth, setCurrentMonth] = useState(() => getDateKeyInTimeZone(new Date(), TIME_ZONE).slice(0, 7));
+  const [availabilityByDate, setAvailabilityByDate] = useState<Record<string, DayAvailability>>({});
+  const [availabilityRefresh, setAvailabilityRefresh] = useState(0);
+  const [isDateAvailabilityLoading, setIsDateAvailabilityLoading] = useState(true);
+  const [dateAvailabilityError, setDateAvailabilityError] = useState<string | null>(null);
   const [address, setAddress] = useState("");
   const [addressError, setAddressError] = useState<string | null>(null);
   const [deliveryFee, setDeliveryFee] = useState(0);
@@ -94,25 +107,95 @@ export default function PrenotaColazionePage() {
   // 💡 LOGICA DI BUSINESS E ORARI
   // ==========================================
 
-  // Calcola quali orari sono ancora prenotabili oggi (45 min di scarto)
-  const availableTimes = useMemo(() => {
-    if (isTomorrow) return TIMES;
-
-    const now = new Date();
-    const LEAD_TIME = 45;
-    const nowInMinutes = now.getHours() * 60 + now.getMinutes() + LEAD_TIME;
-
-    return TIMES.filter(t => {
-      const timePart = t.includes(" - ") ? t.split(" - ")[0] : t;
-      const [h, m] = timePart.split(':').map(Number);
-      return (h * 60 + m) >= nowInMinutes;
-    });
-  }, [isTomorrow]);
-
-  // Se non ci sono orari oggi, forza "Domani"
+  // Aggiorna l'ora ogni 30 secondi: gli slot di oggi scadono mantenendo i 45 minuti di preavviso.
   useEffect(() => {
-    if (!isTomorrow && availableTimes.length === 0) setIsTomorrow(true);
-  }, [availableTimes.length, isTomorrow]);
+    const timer = setInterval(() => setNow(new Date()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    const refreshAvailability = () => setAvailabilityRefresh((current) => current + 1);
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") refreshAvailability();
+    };
+    window.addEventListener("focus", refreshAvailability);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      window.removeEventListener("focus", refreshAvailability);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, []);
+
+  // Carica per il mese visibile le aperture settimanali, le chiusure e le indisponibilità colazione.
+  useEffect(() => {
+    const controller = new AbortController();
+    setIsDateAvailabilityLoading(true);
+    setDateAvailabilityError(null);
+
+    fetch(`/api/colazione/availability?month=${encodeURIComponent(currentMonth)}`, {
+      signal: controller.signal,
+      cache: "no-store",
+    })
+      .then(async (response) => {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || "Disponibilità non raggiungibile.");
+        return data.days as Record<string, DayAvailability>;
+      })
+      .then((days) => setAvailabilityByDate((previous) => ({ ...previous, ...days })))
+      .catch((error) => {
+        if (!controller.signal.aborted) {
+          setDateAvailabilityError(error instanceof Error ? error.message : "Non riesco a verificare le date.");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setIsDateAvailabilityLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [currentMonth, availabilityRefresh]);
+
+  const dateAvailability = useMemo(() => {
+    const todayMinutes = getMinutesInTimeZone(now, TIME_ZONE);
+    return Object.fromEntries(Object.entries(availabilityByDate).map(([date, info]) => {
+      if (date < today) return [date, { available: false, reason: "Data passata" }];
+      if (date === today && info.available && !info.times.some((slot) => {
+        const [hours, minutes] = slot.split(":").map(Number);
+        return hours * 60 + minutes >= todayMinutes + 45;
+      })) {
+        return [date, { available: false, reason: "Orari di oggi terminati" }];
+      }
+      return [date, { available: info.available, reason: info.reason }];
+    })) as Record<string, CalendarDayAvailability>;
+  }, [availabilityByDate, today, now]);
+
+  const selectedAvailability = availabilityByDate[selectedDate];
+  const availableTimes = useMemo(() => {
+    if (!selectedAvailability?.available) return [];
+    if (selectedDate !== today) return selectedAvailability.times;
+    const nowInMinutes = getMinutesInTimeZone(now, TIME_ZONE) + 45;
+    return selectedAvailability.times.filter((slot) => {
+      const [hours, minutes] = slot.split(":").map(Number);
+      return hours * 60 + minutes >= nowInMinutes;
+    });
+  }, [selectedAvailability, selectedDate, today, now]);
+
+  // Se oggi non ha più slot, sposta la scelta al primo giorno futuro prenotabile.
+  useEffect(() => {
+    if (isDateAvailabilityLoading || dateAvailabilityError || selectedDate > today) return;
+    if (!availabilityByDate[selectedDate] || dateAvailability[selectedDate]?.available) return;
+
+    const nextAvailableDate = Object.keys(availabilityByDate)
+      .filter((date) => date >= today && dateAvailability[date]?.available)
+      .sort()[0];
+    if (nextAvailableDate && nextAvailableDate !== selectedDate) {
+      setSelectedDate(nextAvailableDate);
+      setTime("");
+      if (nextAvailableDate.slice(0, 7) !== currentMonth) setCurrentMonth(nextAvailableDate.slice(0, 7));
+    }
+  }, [
+    availabilityByDate, currentMonth, dateAvailability, dateAvailabilityError,
+    isDateAvailabilityLoading, selectedDate, today,
+  ]);
 
   // Auto-seleziona il primo orario disponibile
   useEffect(() => {
@@ -265,7 +348,12 @@ export default function PrenotaColazionePage() {
                 {/* --- 6. DATI UTENTE E MAPPE --- */}
                 {/* 💡 La distanza massima (8.5km) e le coordinate del bar si modificano dentro `_components/user-details-section.tsx` */}
                 <UserDetailsSection 
-                  isTomorrow={isTomorrow} setIsTomorrow={setIsTomorrow}
+                  selectedDate={selectedDate} setSelectedDate={setSelectedDate}
+                  isCalendarOpen={isCalendarOpen} setIsCalendarOpen={setIsCalendarOpen}
+                  currentMonth={currentMonth} setCurrentMonth={setCurrentMonth}
+                  today={today} dateAvailability={dateAvailability}
+                  isDateAvailabilityLoading={isDateAvailabilityLoading}
+                  dateAvailabilityError={dateAvailabilityError}
                   availableTimes={availableTimes} time={time} setTime={setTime}
                   delivery={delivery} setDelivery={setDelivery}
                   address={address} setAddress={setAddress}
@@ -291,7 +379,7 @@ export default function PrenotaColazionePage() {
                     <SubmitButton
                       label={paymentMethod === 'card' ? "Vai al Pagamento" : "Conferma Ordine"}
                       price={cartData.total}
-                      disabled={!time || cartData.total <= 0 || (delivery === 'domicilio' && (!address || !deliveryQuoteToken || !!addressError))}
+                      disabled={!time || !selectedAvailability?.available || !!dateAvailabilityError || isDateAvailabilityLoading || cartData.total <= 0 || (delivery === 'domicilio' && (!address || !deliveryQuoteToken || !!addressError))}
                     />
                     {state.message && !state.success && (
                       <div className="bg-red-50 text-red-600 p-2 rounded-xl text-center text-[11px] mt-2 border border-red-100 font-bold animate-shake">
@@ -306,7 +394,6 @@ export default function PrenotaColazionePage() {
                 <input type="hidden" name="cartDetails" value={JSON.stringify(cartData.items)} />
                 <input type="hidden" name="promoCodeId" value={appliedPromo?.id || ""} />
                 <input type="hidden" name="discountApplied" value={cartData.promoDiscountApplied || 0} />
-                <input type="hidden" name="isTomorrow" value={isTomorrow ? "si" : "no"} />
                 <input type="hidden" name="giftBoxSelected" value={giftBoxSelected ? "si" : "no"} />
               </form>
             )}

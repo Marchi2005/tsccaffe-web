@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { addDaysToDateKey, getDateKeyInTimeZone, isValidDateKey } from "@/lib/date-time";
 
 export type TelegramOrder = {
   id: string;
@@ -6,6 +7,7 @@ export type TelegramOrder = {
   phone: string | null;
   address: string | null;
   delivery_type: string | null;
+  preferred_date?: string | null;
   preferred_time: string | null;
   total_price: number | string;
   discount_applied?: number | string | null;
@@ -55,9 +57,30 @@ function parseOrderNotes(notes: string | null) {
   };
 }
 
+function getOrderDateLabel(order: TelegramOrder) {
+  const date = order.preferred_date;
+  if (date && isValidDateKey(date)) {
+    const today = getDateKeyInTimeZone(new Date(), "Europe/Rome");
+    if (date === today) return "OGGI";
+    if (date === addDaysToDateKey(today, 1)) return "DOMANI";
+
+    const dateForDisplay = new Date(`${date}T12:00:00.000Z`);
+    const label = new Intl.DateTimeFormat("it-IT", {
+      timeZone: "Europe/Rome",
+      weekday: "long",
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    }).format(dateForDisplay);
+    return label.charAt(0).toUpperCase() + label.slice(1);
+  }
+
+  return parseOrderNotes(order.notes).isTomorrow ? "DOMANI" : "OGGI";
+}
+
 export function buildFinalOrderMessage(order: TelegramOrder, paymentStatus: "pagato_online" | "da_pagare_in_sede") {
   const parsed = parseOrderNotes(order.notes);
-  const day = parsed.isTomorrow ? "DOMANI" : "OGGI";
+  const day = getOrderDateLabel(order);
   const delivery = order.delivery_type === "ritiro" ? "🏪 RITIRO IN SEDE" : "🛵 CONSEGNA A DOMICILIO";
   const address = order.delivery_type === "ritiro" ? "" : `\n📍 ${order.address || "Indirizzo non indicato"}`;
   const discount = Number(order.discount_applied || 0);
@@ -102,7 +125,7 @@ export async function sendPendingTelegramMessage(order: TelegramOrder) {
   const text = [
     "⏳ PAGAMENTO ONLINE IN CORSO",
     `${order.full_name || "Un cliente"} ha avviato l'ordine #${order.id.slice(-5).toUpperCase()} da ${euro(order.total_price)}.`,
-    `${parseOrderNotes(order.notes).isTomorrow ? "Domani" : "Oggi"} · ${order.preferred_time || "orario non indicato"}`,
+    `${getOrderDateLabel(order)} · ${order.preferred_time || "orario non indicato"}`,
     "Se il pagamento va a buon fine, questo avviso verrà aggiornato con i dettagli dell'ordine.",
   ].join("\n");
   const result = await telegramRequest("sendMessage", { text });

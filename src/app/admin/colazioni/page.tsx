@@ -48,6 +48,7 @@ type Order = {
   status: string;
   payment_method: string;
   delivery_type: 'domicilio' | 'ritiro';
+  preferred_date?: string | null;
   preferred_time: string;
   notes: string; // Contiene Scontrino + Note Cliente
   promo_code_id?: string;
@@ -100,6 +101,13 @@ function parseOrderNotes(rawNotes: string | null) {
     customerNotes: customerNotesRaw !== 'Nessuna nota aggiuntiva' ? customerNotesRaw : "",
     scontoInfo // 🆕 Restituiamo anche info sullo sconto testuale
   };
+}
+
+function formatPreferredDate(date: string | null | undefined) {
+  if (!date) return null;
+  return new Date(`${date}T12:00:00.000Z`).toLocaleDateString('it-IT', {
+    timeZone: 'Europe/Rome', weekday: 'long', day: 'numeric', month: 'long', year: 'numeric',
+  });
 }
 
 // Calcolo Commissioni Stripe (1.5% + 0.25€)
@@ -504,6 +512,7 @@ export default function AdminDashboard() {
                           {order.delivery_type === 'domicilio' ? <MapPin size={14} /> : <Store size={14} />}
                         </div>
                         <div className="overflow-hidden flex-1">
+                          {order.preferred_date && <span className="block text-[10px] font-bold text-amber-800 capitalize">{formatPreferredDate(order.preferred_date)}</span>}
                           <span className="block font-bold text-slate-900 capitalize text-xs">{order.preferred_time}</span>
                           {order.address && order.address !== "RITIRO IN SEDE" && (
                             <div className="flex justify-between items-center gap-2">
@@ -619,7 +628,10 @@ export default function AdminDashboard() {
 
                 return (
                   <tr key={order.id} className="border-b border-gray-300">
-                    <td className="py-3 align-top font-bold text-lg">{order.preferred_time}</td>
+                    <td className="py-3 align-top">
+                      {order.preferred_date && <span className="block text-xs font-bold capitalize">{formatPreferredDate(order.preferred_date)}</span>}
+                      <span className="font-bold text-lg">{order.preferred_time}</span>
+                    </td>
                     <td className="py-3 align-top pr-4">
                       <div className="font-bold text-base">{order.full_name}</div>
                       <div className="text-xs mt-1 text-gray-600">{order.phone}</div>

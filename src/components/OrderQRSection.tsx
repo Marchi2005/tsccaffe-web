@@ -5,9 +5,15 @@ import QRCode from "react-qr-code";
 import { Download, PackageCheck, Loader2 } from "lucide-react";
 import { toPng } from 'html-to-image';
 
-function OrderQRSection({ orderId }: { orderId: string }) {
+type OrderQRSectionProps = {
+  orderId: string;
+  variant?: "colazione" | "san-valentino";
+};
+
+function OrderQRSection({ orderId, variant = "colazione" }: OrderQRSectionProps) {
   const ticketRef = useRef<HTMLDivElement>(null);
   const [isGenerating, setIsGenerating] = useState(false);
+  const isValentineTicket = variant === "san-valentino";
 
   const generateTicketImage = async () => {
     if (ticketRef.current === null) return;
@@ -31,7 +37,8 @@ function OrderQRSection({ orderId }: { orderId: string }) {
       });
 
       const link = document.createElement('a');
-      link.download = `Ticket-SanValentino-${orderId.slice(0,6).toUpperCase()}.png`;
+      const ticketPrefix = isValentineTicket ? "Ticket-SanValentino" : "Ticket-Colazione";
+      link.download = `${ticketPrefix}-${orderId.slice(0,6).toUpperCase()}.png`;
       link.href = dataUrl;
       link.click();
     } catch (err) {
@@ -108,7 +115,9 @@ function OrderQRSection({ orderId }: { orderId: string }) {
                  </div>
                  
                  <h2 className="text-3xl font-black text-slate-900 tracking-tight leading-none mb-2">Ordine Confermato</h2>
-                 <p className="text-emerald-600 font-bold text-xs uppercase tracking-widest mb-6 border-b border-emerald-100 pb-1">Speciale San Valentino</p>
+                 <p className="text-emerald-600 font-bold text-xs uppercase tracking-widest mb-6 border-b border-emerald-100 pb-1">
+                   {isValentineTicket ? "Speciale San Valentino" : "Colazione prenotata"}
+                 </p>
 
                  {/* QR Box Ticket */}
                  <div className="bg-white p-4 border-4 border-slate-900 rounded-3xl shadow-lg mb-6">
@@ -127,7 +136,7 @@ function OrderQRSection({ orderId }: { orderId: string }) {
              </div>
          </div>
          <div className="text-slate-400 text-[10px] font-bold mt-6 uppercase tracking-[0.2em]">
-             tsccaffè • San Valentino 2026
+             {isValentineTicket ? "tsccaffè • San Valentino 2026" : "tsccaffè • Colazione"}
          </div>
       </div>
 

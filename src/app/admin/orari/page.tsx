@@ -2,8 +2,8 @@
 
 import { useState, useEffect } from "react";
 import Link from "next/link";
-import { ArrowLeft, Save, Plus, Trash2, Clock, CalendarX2, Info, CheckCircle2, AlertCircle, X, CalendarRange } from "lucide-react";
-import { getSchedules, updateWeeklyHours, deleteSpecialClosure, addMultipleSpecialClosures } from "./actions";
+import { ArrowLeft, Save, Plus, Trash2, Clock, CalendarX2, Info, CheckCircle2, AlertCircle, X, CalendarRange, Coffee } from "lucide-react";
+import { getSchedules, updateWeeklyHours, deleteSpecialClosure, addMultipleSpecialClosures, addBreakfastUnavailableDates, deleteBreakfastUnavailableDate } from "./actions";
 
 const daysMap = [
   { id: 1, name: "Lunedì" },
@@ -18,22 +18,31 @@ const daysMap = [
 // Funzione helper per calcolare tutte le date tra due giorni
 function getDatesInRange(startStr: string, endStr: string) {
   const dates = [];
-  let currentDate = new Date(startStr);
-  const stopDate = new Date(endStr);
+  const [startYear, startMonth, startDay] = startStr.split('-').map(Number);
+  const [endYear, endMonth, endDay] = endStr.split('-').map(Number);
+  let currentDate = new Date(Date.UTC(startYear, startMonth - 1, startDay));
+  const stopDate = new Date(Date.UTC(endYear, endMonth - 1, endDay));
   
-  while (currentDate <= stopDate) {
-    const y = currentDate.getFullYear();
-    const m = String(currentDate.getMonth() + 1).padStart(2, '0');
-    const d = String(currentDate.getDate()).padStart(2, '0');
+  while (currentDate.getTime() <= stopDate.getTime()) {
+    const y = currentDate.getUTCFullYear();
+    const m = String(currentDate.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(currentDate.getUTCDate()).padStart(2, '0');
     dates.push(`${y}-${m}-${d}`);
-    currentDate.setDate(currentDate.getDate() + 1);
+    currentDate.setUTCDate(currentDate.getUTCDate() + 1);
   }
   return dates;
+}
+
+function formatDateLabel(date: string) {
+  return new Date(`${date}T12:00:00`).toLocaleDateString('it-IT', {
+    weekday: 'short', day: 'numeric', month: 'short', year: 'numeric',
+  });
 }
 
 export default function OrariAdminPage() {
   const [weekly, setWeekly] = useState<any[]>([]);
   const [special, setSpecial] = useState<any[]>([]);
+  const [breakfastUnavailable, setBreakfastUnavailable] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
 
@@ -41,6 +50,11 @@ export default function OrariAdminPage() {
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [newReason, setNewReason] = useState("");
+
+  // Date in cui il locale è aperto, ma le colazioni non sono prenotabili.
+  const [breakfastStartDate, setBreakfastStartDate] = useState("");
+  const [breakfastEndDate, setBreakfastEndDate] = useState("");
+  const [breakfastReason, setBreakfastReason] = useState("");
 
   // Stato Globale per il Modale Custom
   const [modal, setModal] = useState<{
@@ -63,13 +77,14 @@ export default function OrariAdminPage() {
   const fetchData = async () => {
     setIsLoading(true);
     try {
-      const { weekly, special } = await getSchedules();
+      const { weekly, special, breakfastUnavailable } = await getSchedules();
       const formattedWeekly = daysMap.map(d => {
         const existing = weekly?.find(w => w.day_of_week === d.id);
         return existing || { day_of_week: d.id, is_closed: false, morning_open: "06:30:00", morning_close: "13:30:00", afternoon_open: "15:30:00", afternoon_close: "20:00:00" };
       });
       setWeekly(formattedWeekly);
       setSpecial(special || []);
+      setBreakfastUnavailable(breakfastUnavailable || []);
     } catch (error) {
       showModal("error", "Errore Critico", "Impossibile caricare i dati dal database.");
     }
@@ -133,6 +148,45 @@ export default function OrariAdminPage() {
         showModal("success", "Cancellato", "La data è stata rimossa con successo.");
       } catch (error) {
         showModal("error", "Errore", "Impossibile eliminare la data.");
+      }
+    });
+  };
+
+  const handleAddBreakfastUnavailable = async () => {
+    if (!breakfastStartDate) {
+      return showModal("error", "Dati Mancanti", "Inserisci almeno la data di inizio.");
+    }
+    if (breakfastEndDate && breakfastEndDate < breakfastStartDate) {
+      return showModal("error", "Errore Date", "La data di fine non può essere precedente a quella di inizio.");
+    }
+
+    const dates = getDatesInRange(breakfastStartDate, breakfastEndDate || breakfastStartDate);
+    const reason = breakfastReason.trim() || "Colazioni non disponibili";
+    setIsSaving(true);
+    try {
+      await addBreakfastUnavailableDates(dates.map((unavailable_date) => ({ unavailable_date, reason })));
+      setBreakfastStartDate("");
+      setBreakfastEndDate("");
+      setBreakfastReason("");
+      await fetchData();
+      showModal("success", "Date Aggiornate", `${dates.length} ${dates.length === 1 ? "data resa" : "date rese"} non prenotabile per le colazioni.`);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Impossibile salvare le date non disponibili.";
+      showModal("error", "Errore Server", message);
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const handleDeleteBreakfastUnavailable = (id: number) => {
+    showModal("confirm", "Rendi di nuovo disponibile?", "La data potrà essere prenotata per le colazioni, se il locale risulta aperto.", async () => {
+      try {
+        await deleteBreakfastUnavailableDate(id);
+        await fetchData();
+        showModal("success", "Data Aggiornata", "La data è di nuovo disponibile secondo gli orari del locale.");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Impossibile rimuovere la regola.";
+        showModal("error", "Errore", message);
       }
     });
   };
@@ -249,6 +303,55 @@ export default function OrariAdminPage() {
                       <div className="text-xs text-rose-600 font-bold mt-1 bg-rose-50 px-2 py-0.5 rounded-full inline-block">{sp.reason || "CHIUSO"}</div>
                     </div>
                     <button onClick={() => handleDeleteSpecial(sp.id)} className="p-2.5 text-slate-400 hover:text-white hover:bg-red-500 rounded-xl transition-colors opacity-100 md:opacity-0 md:group-hover:opacity-100" title="Elimina">
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* SEZIONE 3: DATE SENZA PRENOTAZIONI COLAZIONE */}
+          <div className="bg-white p-6 md:p-8 rounded-3xl border border-slate-200 shadow-sm">
+            <h2 className="text-xl font-bold text-slate-800 mb-2 flex items-center gap-2">
+              <Coffee className="text-amber-700" /> Colazioni non disponibili
+            </h2>
+            <p className="text-sm text-slate-500 mb-6">
+              Il locale resta aperto, ma le date qui indicate non saranno prenotabili per le colazioni, né a domicilio né con ritiro. Questa regola non modifica gli orari di apertura pubblici.
+            </p>
+
+            <div className="flex flex-col md:flex-row gap-3 bg-amber-50/60 p-4 rounded-2xl border border-amber-100 mb-8 items-end">
+              <div className="w-full md:w-auto">
+                <label className="text-xs font-bold text-slate-500 mb-1 block uppercase">Dal giorno</label>
+                <input type="date" value={breakfastStartDate} onChange={(e) => setBreakfastStartDate(e.target.value)} className="w-full p-3 text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-amber-500 outline-none" />
+              </div>
+              <div className="w-full md:w-auto">
+                <label className="text-xs font-bold text-slate-500 mb-1 block uppercase">Al giorno <span className="text-[10px] text-slate-400 normal-case">(opzionale)</span></label>
+                <input type="date" value={breakfastEndDate} onChange={(e) => setBreakfastEndDate(e.target.value)} className="w-full p-3 text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-amber-500 outline-none" />
+              </div>
+              <div className="flex-1 w-full">
+                <label className="text-xs font-bold text-slate-500 mb-1 block uppercase">Motivo (solo admin)</label>
+                <input type="text" placeholder="Es: Non effettuiamo colazioni" value={breakfastReason} onChange={(e) => setBreakfastReason(e.target.value)} className="w-full p-3 text-sm border border-slate-200 rounded-xl focus:ring-2 focus:ring-amber-500 outline-none" />
+              </div>
+              <button onClick={handleAddBreakfastUnavailable} disabled={isSaving} className="w-full md:w-auto bg-amber-800 hover:bg-amber-900 disabled:opacity-50 text-white px-6 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 transition-colors">
+                <Plus size={18} /> Aggiungi date
+              </button>
+            </div>
+
+            {breakfastUnavailable.length === 0 ? (
+              <div className="flex flex-col items-center justify-center p-10 text-slate-400 bg-slate-50/50 rounded-2xl border border-dashed border-slate-200">
+                <CalendarRange size={32} className="mb-3 opacity-30" />
+                <p className="text-sm font-medium">Nessuna data senza prenotazioni colazione.</p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {breakfastUnavailable.map((entry) => (
+                  <div key={entry.id} className="flex items-center justify-between gap-3 p-4 bg-white border border-amber-100 rounded-2xl shadow-sm hover:border-amber-300 transition-all group">
+                    <div>
+                      <div className="font-bold text-slate-800 capitalize">{formatDateLabel(entry.unavailable_date)}</div>
+                      <div className="text-xs text-amber-800 font-bold mt-1 bg-amber-50 px-2 py-0.5 rounded-full inline-block">{entry.reason || "Colazioni non disponibili"}</div>
+                    </div>
+                    <button onClick={() => handleDeleteBreakfastUnavailable(entry.id)} className="p-2.5 text-slate-400 hover:text-white hover:bg-red-500 rounded-xl transition-colors" title="Rendi di nuovo disponibile">
                       <Trash2 size={16} />
                     </button>
                   </div>

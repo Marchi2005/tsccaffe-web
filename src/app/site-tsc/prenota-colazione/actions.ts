@@ -8,6 +8,11 @@ import { createClient } from "@supabase/supabase-js";
 import { DRINKS_DATA, PASTRIES_DATA, PRICE_SPREMUTA, PRICE_SUCCO, PRICE_CONFEZIONE_REGALO } from "@/lib/schemas";
 import { sendFinalTelegramMessage, sendPendingTelegramMessage, telegramRequest, withTelegramMessageMarker } from "@/lib/colazione-telegram";
 import { verifyDeliveryPayload, type DeliveryQuotePayload } from "@/lib/delivery-security";
+import { getBreakfastAvailability, type BreakfastDayAvailability } from "@/lib/breakfast-availability";
+import { getDateKeyInTimeZone, getMinutesInTimeZone, isValidDateKey } from "@/lib/date-time";
+import { calculateDeliveryTariff } from "@/lib/delivery-pricing";
+
+const TIME_ZONE = "Europe/Rome";
 
 async function updateOrderNotificationFields(orderId: string, fields: Record<string, unknown>) {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -65,7 +70,7 @@ export async function submitOrder(_prevState: SubmitOrderState, formData: FormDa
     return { success: false, message: "Metodo di pagamento non valido." };
   }
   const promoCodeId = formData.get("promoCodeId") as string | null;
-  const isTomorrow = formData.get("isTomorrow") === "si";
+  const preferredDate = String(formData.get("preferredDate") || "");
   const preferredTime = formData.get("preferredTime") as string;
   const cartDetailsStr = formData.get("cartDetails") as string;
   const clientTotalPrice = parseFloat(formData.get("totalPrice") as string);
@@ -84,21 +89,40 @@ export async function submitOrder(_prevState: SubmitOrderState, formData: FormDa
     return { success: false, message: "Errore nel carrello." };
   }
 
-  // --- 🔒 SICUREZZA 1: VALIDAZIONE ORARIO (LEAD TIME 45 MIN) ---
-  if (!isTomorrow) {
-    const now = new Date();
-    const nowInMinutes = now.getHours() * 60 + now.getMinutes();
-    
-    const timePart = preferredTime.includes("-") ? preferredTime.split(" - ")[0] : preferredTime;
-    const [h, m] = timePart.split(':').map(Number);
-    const chosenInMinutes = h * 60 + m;
+  // --- 🔒 SICUREZZA 1: VALIDAZIONE DATA, APERTURA E ORARI ---
+  if (!isValidDateKey(preferredDate)) {
+    return { success: false, message: "Seleziona una data valida per la colazione." };
+  }
+  const now = new Date();
+  const todayInRome = getDateKeyInTimeZone(now, TIME_ZONE);
+  if (preferredDate < todayInRome) {
+    return { success: false, message: "La data selezionata è già passata. Scegli un altro giorno." };
+  }
 
-    const LEAD_TIME = 45; 
+  let selectedDayAvailability: BreakfastDayAvailability | undefined;
+  try {
+    const availability = await getBreakfastAvailability(preferredDate, preferredDate);
+    selectedDayAvailability = availability[preferredDate];
+  } catch (error) {
+    console.error("Errore verifica data colazione:", error instanceof Error ? error.message : error);
+    return { success: false, message: "Non riesco a verificare la disponibilità. Riprova tra poco." };
+  }
 
-    if (chosenInMinutes < (nowInMinutes + LEAD_TIME)) {
-      return { 
-        success: false, 
-        message: "Tempo di preparazione insufficiente. Scegli un orario più avanti." 
+  if (!selectedDayAvailability?.available) {
+    return { success: false, message: "La data scelta non è disponibile per le colazioni. Seleziona un altro giorno." };
+  }
+  if (!selectedDayAvailability.times.includes(preferredTime)) {
+    return { success: false, message: "L'orario scelto non rientra negli orari di apertura per le colazioni." };
+  }
+
+  // Il preavviso di 45 minuti si applica solo alle prenotazioni per oggi.
+  if (preferredDate === todayInRome) {
+    const nowInMinutes = getMinutesInTimeZone(now, TIME_ZONE);
+    const [hours, minutes] = preferredTime.split(":").map(Number);
+    if (hours * 60 + minutes < nowInMinutes + 45) {
+      return {
+        success: false,
+        message: "Tempo di preparazione insufficiente. Scegli un orario più avanti o un altro giorno.",
       };
     }
   }
@@ -117,7 +141,13 @@ export async function submitOrder(_prevState: SubmitOrderState, formData: FormDa
       return { success: false, message: "Verifica nuovamente l'indirizzo di consegna prima di inviare l'ordine." };
     }
   }
-  const deliveryFee = deliveryQuote?.fee || 0;
+  const deliveryTariff = deliveryQuote
+    ? calculateDeliveryTariff(deliveryQuote.carDistanceMeters, deliveryQuote.bikeDistanceMeters)
+    : null;
+  if (deliveryQuote && (!deliveryTariff || deliveryTariff.fee !== deliveryQuote.fee)) {
+    return { success: false, message: "Il preventivo di consegna non è più valido. Verifica nuovamente l'indirizzo." };
+  }
+  const deliveryFee = deliveryTariff?.fee || 0;
 
   // I prezzi dei prodotti vengono ricalcolati dai listini server. Coupon applicato solo al cibo.
   let merchandiseSubtotal = 0;
@@ -178,8 +208,8 @@ export async function submitOrder(_prevState: SubmitOrderState, formData: FormDa
   const orderLines = receiptItems.map((item) => `• ${item.qty}x ${item.name}`);
   if (appliedPromoCode && serverDiscount > 0) orderLines.push(`• 1x 🎟️ Codice: ${appliedPromoCode} (-€${serverDiscount.toFixed(2)})`);
   if (deliveryQuote && deliveryFee > 0) {
-    const routeDistance = deliveryQuote.vehicle === "bici elettrica" ? deliveryQuote.bikeDistanceMeters : deliveryQuote.carDistanceMeters;
-    const distanceText = routeDistance === null ? "" : ` (${(routeDistance / 1000).toLocaleString("it-IT", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} km, ${deliveryQuote.vehicle})`;
+    const routeDistance = deliveryTariff!.vehicle === "bici elettrica" ? deliveryQuote.bikeDistanceMeters : deliveryQuote.carDistanceMeters;
+    const distanceText = routeDistance === null ? "" : ` (${(routeDistance / 1000).toLocaleString("it-IT", { minimumFractionDigits: 1, maximumFractionDigits: 1 })} km, ${deliveryTariff!.vehicle})`;
     orderLines.push(`• 1x 🚚 Spedizione${distanceText}: €${deliveryFee.toFixed(2)}`);
   }
   if (paymentMethod === "card") orderLines.push(`• 1x Commissioni Stripe: €${stripeFee.toFixed(2)}`);
@@ -187,7 +217,6 @@ export async function submitOrder(_prevState: SubmitOrderState, formData: FormDa
   const orderSummary = orderLines.join("\n");
 
   let finalNotes = `--- DETTAGLI SCONTRINO ---\n${orderSummary}\n\n--- NOTE CLIENTE ---\n${formData.get("notes") || 'Nessuna'}`;
-  if (isTomorrow) finalNotes = `🚨 ORDINE PER DOMANI 🚨\n\n` + finalNotes;
   if (giftBoxSelected) finalNotes += `\n\n🎁 *CONFEZIONE REGALO RICHIESTA*`;
 
   const { data: orderData, error } = await supabase.from("web_orders").insert({
@@ -195,6 +224,7 @@ export async function submitOrder(_prevState: SubmitOrderState, formData: FormDa
     phone: formData.get("phone"),
     address: address,
     delivery_type: deliveryType,
+    preferred_date: preferredDate,
     preferred_time: preferredTime, 
     payment_method: paymentMethod, 
     box_type: formData.get("boxType") || "Colazione", 

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { calculateDeliveryTariff, DELIVERY_ORIGIN, formatRouteDistance } from "@/lib/delivery-pricing";
+import { calculateDeliveryTariff, DELIVERY_ORIGIN } from "@/lib/delivery-pricing";
 import { signDeliveryPayload, verifyDeliveryPayload, type DeliverySuggestionPayload } from "@/lib/delivery-security";
 
 export const runtime = "nodejs";
@@ -115,15 +115,12 @@ export async function POST(request: NextRequest) {
       fee: tariff.fee,
       carDistanceMeters: tariff.carDistanceMeters,
       bikeDistanceMeters: tariff.bikeDistanceMeters,
-      vehicle: tariff.vehicle,
       expiresAt: Date.now() + 10 * 60_000,
     });
     return NextResponse.json({
       quoteToken,
       address: suggestion.address,
       fee: tariff.fee,
-      distance: formatRouteDistance(tariff.vehicle === "bici elettrica" ? tariff.bikeDistanceMeters! : tariff.carDistanceMeters),
-      vehicle: tariff.vehicle,
     }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     console.error("Errore calcolo consegna:", error);

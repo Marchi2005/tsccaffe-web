@@ -15,7 +15,6 @@ export type DeliveryQuotePayload = {
   fee: number;
   carDistanceMeters: number;
   bikeDistanceMeters: number | null;
-  vehicle: "bici elettrica" | "auto";
   expiresAt: number;
 };
 

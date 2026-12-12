@@ -71,7 +71,7 @@ export default async function SuccessPage({ searchParams }: Props) {
           {finalOrderId ? (
              showTicket ? (
                <div className="w-full animate-fade-in-up">
-                 <OrderQRSection orderId={finalOrderId} />
+                 <OrderQRSection orderId={finalOrderId} variant="san-valentino" />
                </div>
              ) : (
                <div className="bg-blue-50 p-5 rounded-2xl w-full border border-blue-100 flex flex-col items-center gap-2 mb-4 animate-fade-in-up">
